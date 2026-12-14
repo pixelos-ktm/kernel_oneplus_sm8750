@@ -51,7 +51,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             bc bison flex make patch rsync git curl python3 python3-yaml \
-            gcc-aarch64-linux-gnu clang lld llvm
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi clang lld llvm
 
       - name: Dynamically clone LineageOS kernel, builder repo & all builder upstreams
         env:
@@ -105,11 +105,23 @@ jobs:
               s = str(val)
               # Replace github.workspace without letting outer Actions expand the pattern
               s = re.sub(re.escape(OPEN_EXPR) + r"\s*github\.workspace\s*" + re.escape(CLOSE_EXPR), work, s)
-              # Boolean patterns: inputs.enable_foo != false && 'true' || 'false'
-              m = re.fullmatch(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*!=\s*false\s*&&\s*'true'\s*\|\|\s*'false'\s*" + re.escape(CLOSE_EXPR), s.strip())
+              # Boolean patterns (with optional schedule guard):
+              #   inputs.enable_foo != false && 'true' || 'false'
+              #   (github.event_name == 'schedule' || inputs.enable_foo != false) && 'true' || 'false'
+              m = re.fullmatch(
+                  re.escape(OPEN_EXPR)
+                  + r"\s*(?:\(\s*github\.event_name\s*==\s*'schedule'\s*\|\|\s*)?inputs\.([A-Za-z0-9_]+)\s*!=\s*false\s*\)?\s*&&\s*'true'\s*\|\|\s*'false'\s*"
+                  + re.escape(CLOSE_EXPR),
+                  s.strip(),
+              )
               if m:
                   return "true" if input_defaults.get(m.group(1), True) is not False else "false"
-              m = re.fullmatch(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*==\s*true\s*&&\s*'true'\s*\|\|\s*'false'\s*" + re.escape(CLOSE_EXPR), s.strip())
+              m = re.fullmatch(
+                  re.escape(OPEN_EXPR)
+                  + r"\s*(?:\(\s*github\.event_name\s*==\s*'schedule'\s*\|\|\s*)?inputs\.([A-Za-z0-9_]+)\s*==\s*true\s*\)?\s*&&\s*'true'\s*\|\|\s*'false'\s*"
+                  + re.escape(CLOSE_EXPR),
+                  s.strip(),
+              )
               if m:
                   return "true" if input_defaults.get(m.group(1), False) is True else "false"
               # Fallback patterns: inputs.foo || 'bar'
@@ -138,6 +150,11 @@ jobs:
                   ek = k.upper()
                   apply_env.setdefault(ek, "true" if v else "false")
 
+          # Fail loudly if any ENABLE_* expression failed to evaluate
+          for k, v in apply_env.items():
+              if k.startswith("ENABLE_") and OPEN_EXPR in v:
+                  raise RuntimeError(f"Failed to evaluate builder env {k}={v}")
+
           env_out = os.path.join(work, "dynamic_apply.env")
           with open(env_out, "w", encoding="utf-8") as f:
               for k, v in sorted(apply_env.items()):
@@ -152,6 +169,9 @@ jobs:
               clone_env[k] = eval_expr(v)
           for k, v in apply_env.items():
               clone_env.setdefault(k, v)
+          for k, v in clone_env.items():
+              if k.startswith("ENABLE_") and OPEN_EXPR in v:
+                  raise RuntimeError(f"Failed to evaluate clone env {k}={v}")
 
           cloned_repos = []
           active_cond = True
@@ -193,7 +213,15 @@ jobs:
           WORK=/tmp/ksync
           KDIR="$WORK/upstream_kernel"
           REPO_DIR="${GITHUB_WORKSPACE}/repo"
-          BASE_DEFCONFIG="$WORK/builder/configs/ktm_6.6.144_base_defconfig"
+          BASE_DEFCONFIG="$WORK/upstream_base.config"
+
+          # Synthesize baseline upstream .config from gki_defconfig + vendor/sun_perf + vendor/oplus/sun_perf
+          rm -rf "$WORK/base_kcfg_out" && mkdir -p "$WORK/base_kcfg_out"
+          make -C "$KDIR" -s O="$WORK/base_kcfg_out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            gki_defconfig vendor/sun_perf.config vendor/oplus/sun_perf.config
+          cp "$WORK/base_kcfg_out/.config" "$BASE_DEFCONFIG"
+          rm -rf "$WORK/base_kcfg_out"
 
           # Load all dynamically extracted ENABLE_* and *_DIR env vars from builder build.yml
           source "$WORK/dynamic_apply.env"
@@ -208,7 +236,7 @@ jobs:
           chmod +x "$WORK/builder/scripts/"*.sh
           bash "$WORK/builder/scripts/apply_susfs.sh" \
             "$KDIR" \
-            "$BASE_DEFCONFIG" \
+            "upstream" \
             "$WORK/susfs4ksu" \
             "$WORK/kernel_patches" \
             "$WORK/Droidspaces-OSS"
@@ -392,7 +420,7 @@ jobs:
           KOUT=/tmp/ksync/kcfg_out
           rm -rf "$KOUT" && mkdir -p "$KOUT"
           make -C "$KDIR" -s O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             gki_defconfig vendor/sun_perf.config vendor/oplus/sun_perf.config vendor/oplus/bakasu.config
 
           echo "=== Auto-generated bakasu.config ==="

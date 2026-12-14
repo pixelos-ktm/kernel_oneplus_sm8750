@@ -503,7 +503,7 @@ jobs:
           cat "$KDIR/arch/arm64/configs/vendor/oplus/bakasu.config"
 
           echo "=== Verified merged .config flags ==="
-          grep -E "^CONFIG_(LOCALVERSION|KSU|KSU_SUSFS|KSU_SUSFS_ENABLE_LOG|BBG|NOMOUNT|NTSYNC|AMNEZIAWG|WIREGUARD|USER_NS|SYSVIPC|PID_NS|NTFS3_FS|SQUASHFS|NET_SCH_CAKE|NET_SCH_FQ_PIE|IP_NF_TARGET_TTL|IP6_NF_TARGET_HL|TLS|TCP_CONG_BBR3|DEFAULT_BBR3|DEFAULT_TCP_CONG|MQ_IOSCHED_ADIOS|MQ_IOSCHED_DEFAULT_ADIOS|SCHED_BORE)=" "$KOUT/.config"
+          grep -E "^CONFIG_(LOCALVERSION|KSU|KSU_SUSFS|KSU_SUSFS_ENABLE_LOG|BBG|NOMOUNT|NTSYNC|AMNEZIAWG|WIREGUARD|USER_NS|SYSVIPC|PID_NS|NTFS3_FS|SQUASHFS|NET_SCH_CAKE|NET_SCH_FQ_PIE|NET_SCH_DEFAULT|DEFAULT_FQ|DEFAULT_NET_SCH|IP_NF_TARGET_TTL|IP6_NF_TARGET_HL|TLS|TCP_CONG_BBR3|DEFAULT_BBR3|DEFAULT_TCP_CONG|MQ_IOSCHED_ADIOS|MQ_IOSCHED_DEFAULT_ADIOS|SCHED_BORE|AUTOFDO_CLANG)=" "$KOUT/.config"
           grep -E "^CONFIG_LSM=" "$KOUT/.config"
 
           EXPECTED_LV="\"-android15-8-g${LINEAGE_SHA12}\""
@@ -531,9 +531,13 @@ jobs:
             CONFIG_TCP_CONG_BBR3=y \
             CONFIG_DEFAULT_BBR3=y \
             'CONFIG_DEFAULT_TCP_CONG="bbr3"' \
+            CONFIG_NET_SCH_DEFAULT=y \
+            CONFIG_DEFAULT_FQ=y \
+            'CONFIG_DEFAULT_NET_SCH="fq"' \
             CONFIG_MQ_IOSCHED_ADIOS=y \
             CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y \
             CONFIG_SCHED_BORE=y \
+            CONFIG_AUTOFDO_CLANG=y \
             CONFIG_NET_SCH_FQ_PIE=y \
             CONFIG_IP_NF_TARGET_TTL=y \
             CONFIG_IP6_NF_TARGET_HL=y \
@@ -543,6 +547,8 @@ jobs:
           grep -q '^CONFIG_LSM=".*baseband_guard.*"' "$KOUT/.config" || { echo "::error::baseband_guard missing from CONFIG_LSM!"; exit 1; }
           grep -q -- '-mtune=oryon-1' "$KDIR/arch/arm64/Makefile" || { echo "::error::-mtune=oryon-1 missing from arch/arm64/Makefile!"; exit 1; }
           grep -q -- '-regalloc-enable-advisor=release' "$KDIR/arch/arm64/Makefile" || { echo "::error::MLGO regalloc probe missing from arch/arm64/Makefile!"; exit 1; }
+          grep -qx 'AUTOFDO_PROFILE := n' "$KDIR/arch/arm64/kvm/hyp/nvhe/Makefile.nvhe" || { echo "::error::AUTOFDO_PROFILE := n missing from arch/arm64/kvm/hyp/nvhe/Makefile.nvhe!"; exit 1; }
+          test -s "$KDIR/android/gki/aarch64/afdo/kernel.afdo" || { echo "::error::In-tree AutoFDO profile missing!"; exit 1; }
           rm -rf "$KOUT"
 
       - name: Sync tree into seventeen-bakasu and commit if changed

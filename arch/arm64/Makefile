@@ -42,6 +42,14 @@ KBUILD_CFLAGS	+= $(call cc-disable-warning, psabi)
 KBUILD_AFLAGS	+= $(compat_vdso)
 
 KBUILD_CFLAGS	+= $(call cc-option,-mabi=lp64)
+
+# PixelOS-KTM: Qualcomm Oryon pipeline scheduling & MLGO regalloc (probed safely via Kbuild)
+KBUILD_CFLAGS	+= $(call cc-option,-mtune=oryon-1)
+ifdef CONFIG_CC_IS_CLANG
+KBUILD_CFLAGS	+= $(call try-run,printf '%s\n' \
+	'long f(long*a){long s=0;long b=1;long c=2;long d=3;long e=4;long g=5;long h=6;long i=7;long j=8;long k=9;long l=10;long m=11;long n=12;long o=13;long p=14;long q=15;for(int x=0;x<16;x++){s+=a[x]^b;b*=a[x]+c;c^=a[x]|d;d+=a[x]&e;e*=a[x]^g;g+=a[x]+h;h^=a[x]*i;i+=a[x]^j;j*=a[x]+k;k^=a[x]|l;l+=a[x]&m;m*=a[x]^n;n+=a[x]+o;o^=a[x]*p;p+=a[x]^q;q*=a[x]+s;}return s^b^c^d^e^g^h^i^j^k^l^m^n^o^p^q;}' \
+	| $(CC) -O2 $(CLANG_FLAGS) -mllvm -regalloc-enable-advisor=release -x c - -c -o "$$TMP",-mllvm -regalloc-enable-advisor=release,)
+endif
 KBUILD_AFLAGS	+= $(call cc-option,-mabi=lp64)
 
 # Avoid generating .eh_frame* sections.

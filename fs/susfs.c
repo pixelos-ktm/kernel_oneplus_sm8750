@@ -369,8 +369,6 @@ __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
 		return false;
 	}
 
-	if (!inode->i_mapping) {
-		SUSFS_LOGE("inode->i_mapping is NULL\n");
 	if (unlikely(S_ISSOCK(inode->i_mode) && susfs_is_current_app_uid())) {
 		struct dentry *dentry;
 		rcu_read_lock();
@@ -383,6 +381,9 @@ __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
 		}
 		rcu_read_unlock();
 	}
+
+	if (!inode->i_mapping) {
+		SUSFS_LOGE("inode->i_mapping is NULL\n");
 		return false;
 	}
 

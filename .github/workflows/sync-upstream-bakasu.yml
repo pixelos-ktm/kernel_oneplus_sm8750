@@ -1,0 +1,469 @@
+name: Sync Upstream Kernel & BakaSU Stack
+
+on:
+  workflow_dispatch:
+    inputs:
+      lineage_ref:
+        description: "LineageOS/android_kernel_oneplus_sm8750 branch or commit"
+        required: false
+        default: "lineage-24.0"
+      builder_ref:
+        description: "meanlint/oneplus-ace6-ktm-bakasu-kernel branch or commit"
+        required: false
+        default: "main"
+      bakasu_ref:
+        description: "Baka-SU/BakaSU branch/tag/commit"
+        required: false
+        default: "main"
+      susfs_branch:
+        description: "simonpunk/susfs4ksu branch"
+        required: false
+        default: "gki-android15-6.6"
+      dry_run:
+        description: "Run full patch + auto bakasu.config + Kconfig gate without pushing"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly on Sunday 22:00 UTC (2h after oneplus-ace6-ktm-bakasu-kernel CI)
+    - cron: "0 22 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-bakasu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Auto-Sync & Verify seventeen-bakasu
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout pixelos-ktm/kernel_oneplus_sm8750 (seventeen-bakasu)
+        uses: actions/checkout@v6
+        with:
+          path: repo
+          fetch-depth: 1
+
+      - name: Install Kconfig & sync dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex make patch rsync git curl python3 python3-yaml \
+            gcc-aarch64-linux-gnu clang lld llvm
+
+      - name: Dynamically clone LineageOS kernel, builder repo & all builder upstreams
+        env:
+          LINEAGE_REF: ${{ inputs.lineage_ref || 'lineage-24.0' }}
+          BUILDER_REF: ${{ inputs.builder_ref || 'main' }}
+          SUSFS_BRANCH: ${{ inputs.susfs_branch || 'gki-android15-6.6' }}
+          BAKASU_REF: ${{ inputs.bakasu_ref || 'main' }}
+        run: |
+          WORK=/tmp/ksync
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          cd "$WORK"
+
+          echo "=== [1/3] Cloning LineageOS kernel (${LINEAGE_REF}) ==="
+          mkdir -p upstream_kernel
+          git -C upstream_kernel init -q
+          git -C upstream_kernel remote add origin https://github.com/LineageOS/android_kernel_oneplus_sm8750.git
+          git -C upstream_kernel fetch --depth 1 origin "$LINEAGE_REF"
+          git -C upstream_kernel checkout -q FETCH_HEAD
+          echo "LINEAGE_SHA=$(git -C upstream_kernel rev-parse --short=9 HEAD)" >> "$GITHUB_ENV"
+          echo "LINEAGE_SHA12=$(git -C upstream_kernel rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+          echo "=== [2/3] Cloning meanlint/oneplus-ace6-ktm-bakasu-kernel (${BUILDER_REF}) ==="
+          git clone --depth 1 -b "$BUILDER_REF" https://github.com/meanlint/oneplus-ace6-ktm-bakasu-kernel.git builder
+          echo "BUILDER_SHA=$(git -C builder rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
+
+          echo "=== [3/3] Dynamically parsing builder build.yml to clone ALL enabled upstreams ==="
+          python3 - "$WORK" <<'PYEOF'
+          import os, re, shlex, subprocess, sys, yaml
+
+          work = sys.argv[1]
+          wf_path = os.path.join(work, "builder", ".github", "workflows", "build.yml")
+          with open(wf_path, "r", encoding="utf-8") as f:
+              wf = yaml.safe_load(f)
+
+          # 1. Read workflow_dispatch input defaults
+          on_block = wf.get("on") or wf.get(True) or {}
+          inputs = (on_block.get("workflow_dispatch") or {}).get("inputs") or {}
+          input_defaults = {}
+          for k, v in inputs.items():
+              if isinstance(v, dict) and "default" in v:
+                  input_defaults[k] = v["default"]
+
+          # Allow workflow_dispatch overrides from this workflow
+          input_defaults["susfs_branch"] = os.environ.get("SUSFS_BRANCH", input_defaults.get("susfs_branch", "gki-android15-6.6"))
+          input_defaults["bakasu_ref"] = os.environ.get("BAKASU_REF", input_defaults.get("bakasu_ref", "main"))
+
+          OPEN_EXPR = "$" + "{{"
+          CLOSE_EXPR = "}}"
+
+          def eval_expr(val):
+              s = str(val)
+              # Replace github.workspace without letting outer Actions expand the pattern
+              s = re.sub(re.escape(OPEN_EXPR) + r"\s*github\.workspace\s*" + re.escape(CLOSE_EXPR), work, s)
+              # Boolean patterns: inputs.enable_foo != false && 'true' || 'false'
+              m = re.fullmatch(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*!=\s*false\s*&&\s*'true'\s*\|\|\s*'false'\s*" + re.escape(CLOSE_EXPR), s.strip())
+              if m:
+                  return "true" if input_defaults.get(m.group(1), True) is not False else "false"
+              m = re.fullmatch(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*==\s*true\s*&&\s*'true'\s*\|\|\s*'false'\s*" + re.escape(CLOSE_EXPR), s.strip())
+              if m:
+                  return "true" if input_defaults.get(m.group(1), False) is True else "false"
+              # Fallback patterns: inputs.foo || 'bar'
+              def repl_or(mo):
+                  key, fallback = mo.group(1), mo.group(2)
+                  return str(input_defaults.get(key) or fallback)
+              s = re.sub(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*\|\|\s*'([^']*)'\s*" + re.escape(CLOSE_EXPR), repl_or, s)
+              def repl_plain(mo):
+                  key = mo.group(1)
+                  return str(input_defaults.get(key, ""))
+              s = re.sub(re.escape(OPEN_EXPR) + r"\s*inputs\.([A-Za-z0-9_]+)\s*" + re.escape(CLOSE_EXPR), repl_plain, s)
+              return s
+
+          steps = wf["jobs"]["build"]["steps"]
+          clone_step = next((st for st in steps if "Clone " in st.get("name", "") and "susfs" in st.get("run", "").lower()), None)
+          apply_step = next((st for st in steps if "apply_susfs.sh" in st.get("run", "")), None)
+          assert clone_step and apply_step, "Could not locate Clone / Apply steps in builder build.yml!"
+
+          # 2. Extract and write resolved env vars for apply_susfs.sh
+          apply_env = {}
+          for k, v in (apply_step.get("env") or {}).items():
+              apply_env[k] = eval_expr(v)
+          # Ensure all ENABLE_* booleans from workflow inputs are exported even if newly added
+          for k, v in input_defaults.items():
+              if k.startswith("enable_") and isinstance(v, bool):
+                  ek = k.upper()
+                  apply_env.setdefault(ek, "true" if v else "false")
+
+          env_out = os.path.join(work, "dynamic_apply.env")
+          with open(env_out, "w", encoding="utf-8") as f:
+              for k, v in sorted(apply_env.items()):
+                  f.write(f"export {k}={shlex.quote(v)}\n")
+          print(f"Exported {len(apply_env)} dynamic env vars for apply_susfs.sh:")
+          for k, v in sorted(apply_env.items()):
+              print(f"  {k}={v}")
+
+          # 3. Parse every `git clone` command from builder Clone step (skip AnyKernel3; keep sm8750-modules!)
+          clone_env = os.environ.copy()
+          for k, v in (clone_step.get("env") or {}).items():
+              clone_env[k] = eval_expr(v)
+          for k, v in apply_env.items():
+              clone_env.setdefault(k, v)
+
+          cloned_repos = []
+          active_cond = True
+          for raw_line in clone_step["run"].splitlines():
+              line = raw_line.strip()
+              m_if = re.match(r'^if \[\s*"\$([A-Za-z0-9_]+)"\s*=\s*"([^"]+)"\s*\];\s*then$', line)
+              if m_if:
+                  active_cond = (clone_env.get(m_if.group(1), "") == m_if.group(2))
+                  continue
+              if line == "fi":
+                  active_cond = True
+                  continue
+              if not active_cond or not line.startswith("git clone "):
+                  continue
+              if "AnyKernel3" in line:
+                  continue
+              expanded = re.sub(r'"\$([A-Za-z0-9_]+)"', lambda mo: shlex.quote(clone_env.get(mo.group(1), "")), line)
+              expanded = re.sub(r'\$([A-Za-z0-9_]+)', lambda mo: shlex.quote(clone_env.get(mo.group(1), "")), expanded)
+              print(f">>> Running: {expanded}")
+              subprocess.run(expanded, shell=True, cwd=work, env=clone_env, check=True)
+              parts = shlex.split(expanded)
+              dest_dir = parts[-1]
+              if os.path.isdir(os.path.join(work, dest_dir, ".git")):
+                  sha = subprocess.check_output(
+                      ["git", "-C", os.path.join(work, dest_dir), "rev-parse", "--short=7", "HEAD"],
+                      text=True,
+                  ).strip()
+                  cloned_repos.append((dest_dir, sha))
+
+          summary_path = os.path.join(work, "cloned_upstreams.txt")
+          with open(summary_path, "w", encoding="utf-8") as f:
+              for name, sha in cloned_repos:
+                  f.write(f"- {name}: {sha}\n")
+          print("Cloned upstream summary:\n" + "".join(f"  - {n}: {s}\n" for n, s in cloned_repos))
+          PYEOF
+
+      - name: Run builder apply_susfs.sh, auto-generate bakasu.config & apply PixelOS inline adaptations
+        run: |
+          WORK=/tmp/ksync
+          KDIR="$WORK/upstream_kernel"
+          REPO_DIR="${GITHUB_WORKSPACE}/repo"
+          BASE_DEFCONFIG="$WORK/builder/configs/ktm_6.6.144_base_defconfig"
+
+          # Load all dynamically extracted ENABLE_* and *_DIR env vars from builder build.yml
+          source "$WORK/dynamic_apply.env"
+
+          # Preserve and temporarily remove dangling pogo_common.h symlink before apply_susfs.sh
+          POGO_LINK=""
+          if [ -L "$KDIR/include/linux/pogo_common.h" ]; then
+            POGO_LINK=$(readlink "$KDIR/include/linux/pogo_common.h")
+            rm -f "$KDIR/include/linux/pogo_common.h"
+          fi
+
+          chmod +x "$WORK/builder/scripts/"*.sh
+          bash "$WORK/builder/scripts/apply_susfs.sh" \
+            "$KDIR" \
+            "$BASE_DEFCONFIG" \
+            "$WORK/susfs4ksu" \
+            "$WORK/kernel_patches" \
+            "$WORK/Droidspaces-OSS"
+
+          # Record exact BakaSU / NoMount / BBG SHAs before stripping nested .git dirs
+          cd "$KDIR"
+          if [ -f KernelSU/.git/shallow ]; then
+            git -C KernelSU fetch --unshallow -q || true
+          fi
+          KSU_LOCAL_VERSION=$(git -C KernelSU rev-list --count HEAD)
+          KSU_TAG_NAME=$(git -C KernelSU describe --tags --abbrev=0 2>/dev/null || echo "v4.2.0")
+          KSU_COMMIT_SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          KSU_BRANCH_NAME=$(git -C KernelSU branch --show-current 2>/dev/null || echo "${BAKASU_REF:-main}")
+          [ -n "$KSU_BRANCH_NAME" ] || KSU_BRANCH_NAME="${BAKASU_REF:-main}"
+          BBG_SHA=$(git -C Baseband-guard rev-parse --short=7 HEAD 2>/dev/null || echo "main")
+          NOMOUNT_SHA=$(git -C NoMount rev-parse --short=7 HEAD 2>/dev/null || echo "dev")
+
+          {
+            echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA"
+            echo "KSU_TAG_NAME=$KSU_TAG_NAME"
+            echo "KSU_LOCAL_VERSION=$KSU_LOCAL_VERSION"
+            echo "BBG_SHA=$BBG_SHA"
+            echo "NOMOUNT_SHA=$NOMOUNT_SHA"
+          } >> "$GITHUB_ENV"
+
+          # 1. Auto-generate arch/arm64/configs/vendor/oplus/bakasu.config (KEEPING standard GKI CONFIG_LOCALVERSION!)
+          python3 - "$BASE_DEFCONFIG" "$KDIR/out/.config" "$WORK/builder/scripts/apply_susfs.sh" "$KDIR/arch/arm64/configs/vendor/oplus/bakasu.config" <<'PYEOF'
+          import re, sys
+
+          base_path, out_path, script_path, dest_path = sys.argv[1:5]
+
+          def parse_cfg(path):
+              entries = {}
+              order = []
+              with open(path, "r", encoding="utf-8") as f:
+                  for raw in f:
+                      line = raw.strip()
+                      m1 = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.*)$", line)
+                      m2 = re.match(r"^# (CONFIG_[A-Za-z0-9_]+) is not set$", line)
+                      if m1:
+                          k = m1.group(1)
+                          if k not in entries:
+                              order.append(k)
+                          entries[k] = line
+                      elif m2:
+                          k = m2.group(1)
+                          if k not in entries:
+                              order.append(k)
+                          entries[k] = line
+              return entries, order
+
+          base_cfg, _ = parse_cfg(base_path)
+          out_cfg, out_order = parse_cfg(out_path)
+
+          # Collect every CONFIG_* touched by scripts/config in apply_susfs.sh (ordered!)
+          script_keys = []
+          with open(script_path, "r", encoding="utf-8") as f:
+              for m in re.finditer(r"scripts/config\s+--file\s+out/\.config\s+--(?:enable|disable|set-str|set-val|module)\s+([A-Za-z0-9_]+)", f.read()):
+                  k = m.group(1)
+                  if not k.startswith("CONFIG_"):
+                      k = "CONFIG_" + k
+                  if k not in script_keys:
+                      script_keys.append(k)
+
+          # Keep CONFIG_LOCALVERSION so inline PixelOS ROM & /vendor_dlkm share standard Android 15 GKI naming
+          SKIP_KEYS = set()
+
+          final_keys = []
+          for k in script_keys:
+              if k not in SKIP_KEYS and k in out_cfg and k not in final_keys:
+                  final_keys.append(k)
+          for k in out_order:
+              if k in SKIP_KEYS or k in final_keys:
+                  continue
+              if base_cfg.get(k) != out_cfg[k]:
+                  final_keys.append(k)
+
+          lines = [
+              "# Auto-synced PixelOS 17 inline kernel config fragment",
+              "# Derived automatically from meanlint/oneplus-ace6-ktm-bakasu-kernel (scripts/apply_susfs.sh)",
+              "# Merged after gki_defconfig + vendor/sun_perf.config + vendor/oplus/sun_perf.config",
+              "",
+          ]
+          for k in final_keys:
+              lines.append(out_cfg[k])
+
+          with open(dest_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          print(f"Auto-generated bakasu.config with {len(final_keys)} config entries.")
+          PYEOF
+
+          # 2. Patch KernelSU/kernel/Kbuild for vendored in-tree build (no nested .git)
+          python3 - "$KDIR/KernelSU/kernel/Kbuild" "$KSU_LOCAL_VERSION" "$KSU_TAG_NAME" "$KSU_COMMIT_SHA" "$KSU_BRANCH_NAME" <<'PYEOF'
+          import re, sys
+          path, local_ver, tag, sha, branch = sys.argv[1:6]
+          with open(path, "r", encoding="utf-8") as f:
+              s = f.read()
+
+          err_block = re.compile(r'ifeq \(\$\(LOCAL_GIT_EXISTS\),0\)\n.*?endif\n+', re.DOTALL)
+          assert err_block.search(s), "Expected LOCAL_GIT_EXISTS == 0 error block in KernelSU/kernel/Kbuild!"
+          s = err_block.sub("", s, count=1)
+
+          git_ver_start = '$(shell cd $(KSU_SRC); [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow)'
+          git_ver_end_pat = re.compile(r'(KSU_BRANCH_NAME := .*?\n)')
+          assert git_ver_start in s, "Expected git version block start in KernelSU/kernel/Kbuild!"
+          s = s.replace(git_ver_start, "ifeq ($(LOCAL_GIT_EXISTS),1)\n" + git_ver_start, 1)
+
+          fallback = (
+              "else\n"
+              "# Vendored in-tree build (no nested .git submodule)\n"
+              f"KSU_LOCAL_VERSION := {local_ver}\n"
+              "KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)\n"
+              f"KSU_TAG_NAME    := {tag}\n"
+              f"KSU_COMMIT_SHA  := {sha}\n"
+              f"KSU_BRANCH_NAME := {branch}\n"
+              "endif\n"
+          )
+          s, n = git_ver_end_pat.subn(r"\1" + fallback, s, count=1)
+          assert n == 1, "Failed to insert vendored fallback in KernelSU/kernel/Kbuild!"
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+          print(f"Patched KernelSU/kernel/Kbuild fallback: {local_ver} / {tag} / {sha} ({branch})")
+          PYEOF
+
+          # 3. Extract latest CONFIG_FAKE_DISABLE from builder build.yml and set default in kernel/Makefile
+          python3 - "$KDIR/kernel/Makefile" "$WORK/builder/.github/workflows/build.yml" <<'PYEOF'
+          import re, sys
+          mk_path, wf_path = sys.argv[1:3]
+          with open(wf_path, "r", encoding="utf-8") as f:
+              wf = f.read()
+          m = re.search(r'export CONFIG_FAKE_DISABLE="([^"]+)"', wf)
+          assert m, "CONFIG_FAKE_DISABLE list not found in builder build.yml!"
+          fake_list = m.group(1).strip()
+
+          with open(mk_path, "r", encoding="utf-8") as f:
+              mk = f.read()
+          target = "CONFIG_FAKE_DISABLE ?=\n"
+          assert target in mk, "CONFIG_FAKE_DISABLE ?= not found in kernel/Makefile!"
+          mk = mk.replace(target, f"CONFIG_FAKE_DISABLE ?= {fake_list}\n", 1)
+          with open(mk_path, "w", encoding="utf-8") as f:
+              f.write(mk)
+          print(f"Set default CONFIG_FAKE_DISABLE ({len(fake_list.split())} entries) in kernel/Makefile")
+          PYEOF
+
+          # 4. Ensure SUSFS_LOGI_RL / SUSFS_LOGE_RL stubs exist when logging is disabled
+          python3 - "$KDIR/fs/susfs.c" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          if "#define SUSFS_LOGI_RL" not in s and "#define SUSFS_LOGI(fmt, ...)" in s:
+              s = s.replace(
+                  "#define SUSFS_LOGI(fmt, ...)\n#define SUSFS_LOGE(fmt, ...)",
+                  "#define SUSFS_LOGI(fmt, ...)\n#define SUSFS_LOGE(fmt, ...)\n#define SUSFS_LOGI_RL(fmt, ...)\n#define SUSFS_LOGE_RL(fmt, ...)",
+                  1,
+              )
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s)
+              print("Added SUSFS_LOGI_RL/SUSFS_LOGE_RL no-log stubs to fs/susfs.c")
+          PYEOF
+
+          # 5. Restore pogo_common.h symlink & clean temporary files / nested .git
+          if [ -n "$POGO_LINK" ]; then
+            rm -f "$KDIR/include/linux/pogo_common.h"
+            ln -s "$POGO_LINK" "$KDIR/include/linux/pogo_common.h"
+            echo "Restored symlink include/linux/pogo_common.h -> $POGO_LINK"
+          fi
+
+          rm -rf "$KDIR/out"
+          find "$KDIR" -mindepth 2 -name ".git" -exec rm -rf {} + 2>/dev/null || true
+          find "$KDIR" -mindepth 2 -name ".github" -exec rm -rf {} + 2>/dev/null || true
+          find "$KDIR" \( -name "*.orig" -o -name "*.rej" \) -not -path "$KDIR/.git/*" -delete
+
+          test -z "$(find "$KDIR" -name '*.rej' -not -path "$KDIR/.git/*")"
+          test -z "$(find "$KDIR" -mindepth 2 -name '.git')"
+          test -L "$KDIR/fs/nomount"
+
+      - name: Verify PixelOS 17 Kconfig merge gate (incl. GKI LOCALVERSION)
+        run: |
+          KDIR=/tmp/ksync/upstream_kernel
+          KOUT=/tmp/ksync/kcfg_out
+          rm -rf "$KOUT" && mkdir -p "$KOUT"
+          make -C "$KDIR" -s O="$KOUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            gki_defconfig vendor/sun_perf.config vendor/oplus/sun_perf.config vendor/oplus/bakasu.config
+
+          echo "=== Auto-generated bakasu.config ==="
+          cat "$KDIR/arch/arm64/configs/vendor/oplus/bakasu.config"
+
+          echo "=== Verified merged .config flags ==="
+          grep -E "^CONFIG_(LOCALVERSION|KSU|KSU_SUSFS|KSU_SUSFS_ENABLE_LOG|BBG|NOMOUNT|NTSYNC|AMNEZIAWG|WIREGUARD|USER_NS|SYSVIPC|PID_NS|NTFS3_FS|SQUASHFS|NET_SCH_CAKE)=" "$KOUT/.config"
+          grep -E "^CONFIG_LSM=" "$KOUT/.config"
+
+          EXPECTED_LV="\"-android15-8-g${LINEAGE_SHA12}\""
+          grep -qx "CONFIG_LOCALVERSION=${EXPECTED_LV}" "$KOUT/.config" || {
+            echo "::error::Expected CONFIG_LOCALVERSION=${EXPECTED_LV} in merged .config!"
+            exit 1
+          }
+          grep -qx "# CONFIG_LOCALVERSION_AUTO is not set" "$KOUT/.config" || {
+            echo "::error::CONFIG_LOCALVERSION_AUTO must be disabled!"
+            exit 1
+          }
+
+          for flag in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_ENABLE_LOG=y \
+            CONFIG_BBG=y \
+            CONFIG_NOMOUNT=y \
+            CONFIG_NTSYNC=y \
+            CONFIG_AMNEZIAWG=y \
+            CONFIG_WIREGUARD=y \
+            CONFIG_USER_NS=y \
+            CONFIG_SYSVIPC=y \
+            CONFIG_PID_NS=y; do
+            grep -qx "$flag" "$KOUT/.config" || { echo "::error::Missing $flag in merged .config!"; exit 1; }
+          done
+          grep -q '^CONFIG_LSM=".*baseband_guard.*"' "$KOUT/.config" || { echo "::error::baseband_guard missing from CONFIG_LSM!"; exit 1; }
+          rm -rf "$KOUT"
+
+      - name: Sync tree into seventeen-bakasu and commit if changed
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+        run: |
+          WORK=/tmp/ksync
+          KDIR="$WORK/upstream_kernel"
+          REPO_DIR="${GITHUB_WORKSPACE}/repo"
+
+          # Sync everything EXCEPT .git and .github/ (keeps workflow untouched so GITHUB_TOKEN can push!)
+          rsync -a --delete --exclude='.git' --exclude='.github/' "$KDIR/" "$REPO_DIR/"
+
+          cd "$REPO_DIR"
+          git status --short | head -n 40
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Already up-to-date with all upstreams; nothing to commit."
+            exit 0
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY_RUN=true: verified changes cleanly; skipping commit & push."
+            exit 0
+          fi
+
+          CLONED_LIST=$(cat "$WORK/cloned_upstreams.txt")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Sync upstream kernel & BakaSU stack ($(date -u +%Y-%m-%d))
+
+          - LineageOS/android_kernel_oneplus_sm8750: ${LINEAGE_SHA} (GKI: -android15-8-g${LINEAGE_SHA12})
+          - meanlint/oneplus-ace6-ktm-bakasu-kernel: ${BUILDER_SHA}
+          - BakaSU: ${KSU_COMMIT_SHA} (${KSU_TAG_NAME}, rev ${KSU_LOCAL_VERSION})
+          - Baseband-guard: ${BBG_SHA}
+          - NoMount: ${NOMOUNT_SHA}
+          ${CLONED_LIST}"
+
+          git push origin HEAD:seventeen-bakasu
+          echo "Successfully pushed updated seventeen-bakasu!"

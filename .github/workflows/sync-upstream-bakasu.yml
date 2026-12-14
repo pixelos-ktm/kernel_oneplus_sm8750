@@ -98,6 +98,24 @@ jobs:
           input_defaults["susfs_branch"] = os.environ.get("SUSFS_BRANCH", input_defaults.get("susfs_branch", "gki-android15-6.6"))
           input_defaults["bakasu_ref"] = os.environ.get("BAKASU_REF", input_defaults.get("bakasu_ref", "main"))
 
+          # Resolve dynamic needs.check.outputs.* values referenced by builder build.yml
+          nomount_ref = "dev"
+          try:
+              ls_out = subprocess.check_output(
+                  ["git", "ls-remote", "https://github.com/maxsteeel/nomount.git", "refs/heads/dev"],
+                  text=True,
+                  timeout=30,
+              ).strip()
+              if ls_out:
+                  nomount_ref = ls_out.split()[0]
+          except Exception as exc:
+              print(f"Warning: could not resolve maxsteeel/nomount dev HEAD ({exc}); falling back to 'dev'")
+
+          check_outputs = {
+              "resolved_kernel_commit": os.environ.get("LINEAGE_SHA", ""),
+              "resolved_nomount_commit": nomount_ref,
+          }
+
           OPEN_EXPR = "$" + "{{"
           CLOSE_EXPR = "}}"
 
@@ -105,6 +123,14 @@ jobs:
               s = str(val)
               # Replace github.workspace without letting outer Actions expand the pattern
               s = re.sub(re.escape(OPEN_EXPR) + r"\s*github\.workspace\s*" + re.escape(CLOSE_EXPR), work, s)
+              # Replace needs.check.outputs.<key>
+              def repl_check(mo):
+                  return str(check_outputs.get(mo.group(1), ""))
+              s = re.sub(
+                  re.escape(OPEN_EXPR) + r"\s*needs\.check\.outputs\.([A-Za-z0-9_]+)\s*" + re.escape(CLOSE_EXPR),
+                  repl_check,
+                  s,
+              )
               # Boolean patterns (with optional schedule guard):
               #   inputs.enable_foo != false && 'true' || 'false'
               #   (github.event_name == 'schedule' || inputs.enable_foo != false) && 'true' || 'false'
@@ -150,9 +176,9 @@ jobs:
                   ek = k.upper()
                   apply_env.setdefault(ek, "true" if v else "false")
 
-          # Fail loudly if any ENABLE_* expression failed to evaluate
+          # Fail loudly if ANY expression in apply_env failed to evaluate
           for k, v in apply_env.items():
-              if k.startswith("ENABLE_") and OPEN_EXPR in v:
+              if OPEN_EXPR in v:
                   raise RuntimeError(f"Failed to evaluate builder env {k}={v}")
 
           env_out = os.path.join(work, "dynamic_apply.env")
@@ -169,17 +195,39 @@ jobs:
               clone_env[k] = eval_expr(v)
           for k, v in apply_env.items():
               clone_env.setdefault(k, v)
-          for k, v in clone_env.items():
-              if k.startswith("ENABLE_") and OPEN_EXPR in v:
-                  raise RuntimeError(f"Failed to evaluate clone env {k}={v}")
+          for k in (clone_step.get("env") or {}):
+              if OPEN_EXPR in clone_env.get(k, ""):
+                  raise RuntimeError(f"Failed to evaluate clone env {k}={clone_env[k]}")
+
+          def eval_shell_if(if_line, env_map):
+              m = re.match(r'^if\s+(.+?);\s*then$', if_line)
+              if not m:
+                  return None
+              expr = m.group(1).strip()
+              # Evaluate OR-separated groups of AND-separated `[ "$VAR" = "VAL" ]` clauses
+              or_parts = re.split(r'\s*\|\|\s*', expr)
+              or_val = False
+              for or_part in or_parts:
+                  and_parts = re.split(r'\s*&&\s*', or_part.strip())
+                  and_val = True
+                  for clause in and_parts:
+                      cm = re.fullmatch(r'\[\s*"\$([A-Za-z0-9_]+)"\s*(=|==|!=)\s*"([^"]*)"\s*\]', clause.strip())
+                      if not cm:
+                          return None
+                      var, op, val = cm.group(1), cm.group(2), cm.group(3)
+                      cur = env_map.get(var, "")
+                      res = (cur == val) if op in ("=", "==") else (cur != val)
+                      and_val = and_val and res
+                  or_val = or_val or and_val
+              return or_val
 
           cloned_repos = []
           active_cond = True
           for raw_line in clone_step["run"].splitlines():
               line = raw_line.strip()
-              m_if = re.match(r'^if \[\s*"\$([A-Za-z0-9_]+)"\s*=\s*"([^"]+)"\s*\];\s*then$', line)
-              if m_if:
-                  active_cond = (clone_env.get(m_if.group(1), "") == m_if.group(2))
+              cond = eval_shell_if(line, clone_env)
+              if cond is not None:
+                  active_cond = cond
                   continue
               if line == "fi":
                   active_cond = True
@@ -398,7 +446,35 @@ jobs:
               print("Added SUSFS_LOGI_RL/SUSFS_LOGE_RL no-log stubs to fs/susfs.c")
           PYEOF
 
-          # 5. Restore pogo_common.h symlink & clean temporary files / nested .git
+          # 5. Align inline ROM build with upstream -mtune=oryon-1 & MLGO regalloc (probed safely via Kbuild)
+          if [ "${ENABLE_PERF_TWEAKS:-true}" = "true" ]; then
+            python3 - "$KDIR/arch/arm64/Makefile" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          marker = "# PixelOS-KTM: Qualcomm Oryon pipeline scheduling & MLGO regalloc"
+          if marker not in s:
+              anchor = "KBUILD_CFLAGS\t+= $(call cc-option,-mabi=lp64)\n"
+              assert anchor in s, "Expected -mabi=lp64 anchor in arch/arm64/Makefile!"
+              snippet = (
+                  "\n"
+                  f"{marker} (probed safely via Kbuild)\n"
+                  "KBUILD_CFLAGS\t+= $(call cc-option,-mtune=oryon-1)\n"
+                  "ifdef CONFIG_CC_IS_CLANG\n"
+                  "KBUILD_CFLAGS\t+= $(call try-run,printf '%s\\n' \\\n"
+                  "\t'long f(long*a){long s=0;long b=1;long c=2;long d=3;long e=4;long g=5;long h=6;long i=7;long j=8;long k=9;long l=10;long m=11;long n=12;long o=13;long p=14;long q=15;for(int x=0;x<16;x++){s+=a[x]^b;b*=a[x]+c;c^=a[x]|d;d+=a[x]&e;e*=a[x]^g;g+=a[x]+h;h^=a[x]*i;i+=a[x]^j;j*=a[x]+k;k^=a[x]|l;l+=a[x]&m;m*=a[x]^n;n+=a[x]+o;o^=a[x]*p;p+=a[x]^q;q*=a[x]+s;}return s^b^c^d^e^g^h^i^j^k^l^m^n^o^p^q;}' \\\n"
+                  "\t| $(CC) -O2 $(CLANG_FLAGS) -mllvm -regalloc-enable-advisor=release -x c - -c -o \"$$TMP\",-mllvm -regalloc-enable-advisor=release,)\n"
+                  "endif\n"
+              )
+              s = s.replace(anchor, anchor + snippet, 1)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s)
+              print("Injected Kbuild-probed -mtune=oryon-1 & MLGO regalloc into arch/arm64/Makefile")
+          PYEOF
+          fi
+
+          # 6. Restore pogo_common.h symlink & clean temporary files / nested .git
           if [ -n "$POGO_LINK" ]; then
             rm -f "$KDIR/include/linux/pogo_common.h"
             ln -s "$POGO_LINK" "$KDIR/include/linux/pogo_common.h"
@@ -427,7 +503,7 @@ jobs:
           cat "$KDIR/arch/arm64/configs/vendor/oplus/bakasu.config"
 
           echo "=== Verified merged .config flags ==="
-          grep -E "^CONFIG_(LOCALVERSION|KSU|KSU_SUSFS|KSU_SUSFS_ENABLE_LOG|BBG|NOMOUNT|NTSYNC|AMNEZIAWG|WIREGUARD|USER_NS|SYSVIPC|PID_NS|NTFS3_FS|SQUASHFS|NET_SCH_CAKE)=" "$KOUT/.config"
+          grep -E "^CONFIG_(LOCALVERSION|KSU|KSU_SUSFS|KSU_SUSFS_ENABLE_LOG|BBG|NOMOUNT|NTSYNC|AMNEZIAWG|WIREGUARD|USER_NS|SYSVIPC|PID_NS|NTFS3_FS|SQUASHFS|NET_SCH_CAKE|NET_SCH_FQ_PIE|IP_NF_TARGET_TTL|IP6_NF_TARGET_HL|TLS|TCP_CONG_BBR3|DEFAULT_BBR3|DEFAULT_TCP_CONG|MQ_IOSCHED_ADIOS|MQ_IOSCHED_DEFAULT_ADIOS|SCHED_BORE)=" "$KOUT/.config"
           grep -E "^CONFIG_LSM=" "$KOUT/.config"
 
           EXPECTED_LV="\"-android15-8-g${LINEAGE_SHA12}\""
@@ -451,10 +527,22 @@ jobs:
             CONFIG_WIREGUARD=y \
             CONFIG_USER_NS=y \
             CONFIG_SYSVIPC=y \
-            CONFIG_PID_NS=y; do
+            CONFIG_PID_NS=y \
+            CONFIG_TCP_CONG_BBR3=y \
+            CONFIG_DEFAULT_BBR3=y \
+            'CONFIG_DEFAULT_TCP_CONG="bbr3"' \
+            CONFIG_MQ_IOSCHED_ADIOS=y \
+            CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y \
+            CONFIG_SCHED_BORE=y \
+            CONFIG_NET_SCH_FQ_PIE=y \
+            CONFIG_IP_NF_TARGET_TTL=y \
+            CONFIG_IP6_NF_TARGET_HL=y \
+            CONFIG_TLS=y; do
             grep -qx "$flag" "$KOUT/.config" || { echo "::error::Missing $flag in merged .config!"; exit 1; }
           done
           grep -q '^CONFIG_LSM=".*baseband_guard.*"' "$KOUT/.config" || { echo "::error::baseband_guard missing from CONFIG_LSM!"; exit 1; }
+          grep -q -- '-mtune=oryon-1' "$KDIR/arch/arm64/Makefile" || { echo "::error::-mtune=oryon-1 missing from arch/arm64/Makefile!"; exit 1; }
+          grep -q -- '-regalloc-enable-advisor=release' "$KDIR/arch/arm64/Makefile" || { echo "::error::MLGO regalloc probe missing from arch/arm64/Makefile!"; exit 1; }
           rm -rf "$KOUT"
 
       - name: Sync tree into seventeen-bakasu and commit if changed

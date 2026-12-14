@@ -2404,7 +2404,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
 #define NM_LIST_SKIP_BITS 20
 #define NM_LIST_IDX_MASK ((1U << NM_LIST_SKIP_BITS) - 1U)
 
-static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avail, u32 *next_arg)
+static __always_inline __no_sanitize_undefined int nm_list_rules(struct nm_payload *payload, size_t avail, u32 *next_arg)
 {
     u32 start_bkt = payload->arg1 >> NM_LIST_SKIP_BITS;
     u32 skip = payload->arg1 & NM_LIST_IDX_MASK;
@@ -2431,6 +2431,7 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avai
             for (int i = 0; i < rules->count; i++, bkt_idx++) {
                 struct nm_rule *r = &rules->rules[i];
                 char *p = NULL;
+                const char *q;
                 int r_len_str = 0;
                 size_t head_len;
 
@@ -2445,7 +2446,9 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, size_t avai
                         status = PTR_ERR(p);
                         goto list_done;
                     }
-                    r_len_str = strnlen(p, buf_end - p);
+                    q = p;
+                    while (q < buf_end && *q) q++;
+                    r_len_str = q - p;
                 }
                 if (head_len + r_len_str > (size_t)(buf_end - buf_ptr)) goto list_full;
                 if (p && p != buf_ptr + head_len) memmove(buf_ptr + head_len, p, r_len_str);
@@ -2550,7 +2553,7 @@ static __always_inline int nm_uid_del(uid_t target)
 
 /*** Payload Communication API ***/
 
-static int nm_process_payload(unsigned long user_addr, u32 size)
+static __no_sanitize_undefined int nm_process_payload(unsigned long user_addr, u32 size)
 {
     struct nm_payload *payload;
     struct page *pages_stack[16];
@@ -2562,10 +2565,7 @@ static int nm_process_payload(unsigned long user_addr, u32 size)
     size_t avail;
     int pinned, ret = -EFAULT;
 
-    if (!size) {
-        if (pg_off) return -EINVAL;
-        size = sizeof(*payload);
-    }
+    if (!size) size = sizeof(*payload);
     if (size < sizeof(*payload) || size > NM_MAX_PAYLOAD || pg_off + sizeof(*payload) > PAGE_SIZE)
         return -EINVAL;
 
@@ -2590,7 +2590,7 @@ static int nm_process_payload(unsigned long user_addr, u32 size)
     payload = (void *)((char *)kaddr + pg_off);
     if (payload->magic != NM_MAGIC_SIG) goto out_map;
 
-    avail = size > sizeof(*payload) ? size - sizeof(*payload) : sizeof(payload->buffer);
+    avail = size - offsetof(struct nm_payload, buffer);
     payload->status = 0;
 
     switch (payload->cmd) {
@@ -2712,7 +2712,11 @@ static int nm_process_payload(unsigned long user_addr, u32 size)
 out_map:
     if (nr_pages == 1) kunmap(pages[0]);
     else vunmap(kaddr);
-    for (int i = 0; i < pinned; i++) set_page_dirty_lock(pages[i]);
+    for (int i = 0; i < pinned; i++) {
+        struct page *head = compound_head(pages[i]);
+        if (i == 0 || head != compound_head(pages[i - 1]))
+            set_page_dirty_lock(head);
+    }
 out:
     for (int i = 0; i < pinned; i++) put_page(pages[i]);
     if (pages != pages_stack) kfree(pages);
